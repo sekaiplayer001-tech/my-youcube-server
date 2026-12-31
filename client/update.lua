@@ -1,5 +1,5 @@
 -- Replaces youcubeapi.lua of an installed YouCube client with this server's version
-local base = "https://my-youcube-server-production.up.railway.app/client/"
+local base = "https://raw.githubusercontent.com/sekaiplayer001-tech/my-youcube-server/main/client/"
 local dirs = { ".", "lib", "apis", "modules", "/", "/lib", "/apis", "/modules", "/Program_Files/YouCube", "/Program_Files/YouCube/lib" }
 
 local function find(name)
