@@ -1,5 +1,5 @@
 -- Modified copy of CC-YouCube/client (GPL-3.0, see LICENSE.txt):
--- faster frame decoding, late frames are dropped, video follows the audio clock.
+-- faster frame decoding, late frames are dropped, video follows the audio that was actually played.
 
 --[[- Lua library for accessing [YouCub's API](https://commandcracker.github.io/YouCube/)
     @module youcubeapi
@@ -271,6 +271,8 @@ function AudioDevice.new(object)
 
     function self:reset() end
 
+    function self:finish() end
+
     function self:setVolume(volume) end
 
     return self
@@ -286,8 +288,24 @@ end
 ]]
 local Speaker = {}
 
--- When the current audio started playing (ms). The video follows this clock.
-local audio_start
+-- The video follows the audio of one speaker (all times in ms)
+local audio_start -- when it started, moved forward by every gap in the sound
+local audio_end -- when the sound written so far runs out
+local audio_clock -- the speaker that is being timed
+local audio_pending -- a speaker is going to play, but has not finished yet
+
+--- Start time of a video that stays in step with the audio
+local function video_start(fallback)
+    if not audio_pending then
+        return audio_start or fallback
+    end
+    local now = os.epoch("utc")
+    if not audio_start then
+        return math.huge -- no sound yet
+    end
+    -- While the sound has run out, the picture waits for it
+    return audio_start + math.max(0, now - audio_end)
+end
 
 local decoder
 local status, dfpwm = pcall(require, "cc.audio.dfpwm")
@@ -317,11 +335,27 @@ function Speaker.new(speaker)
         while not self.speaker.playAudio(buffer, self.volume) do
             os.pullEvent("speaker_audio_empty")
         end
-        audio_start = audio_start or os.epoch("utc")
+
+        local now = os.epoch("utc")
+        if not audio_clock then
+            audio_clock, audio_start, audio_end = self, now, now
+        end
+        if audio_clock == self then
+            if now > audio_end then
+                audio_start = audio_start + (now - audio_end)
+                audio_end = now
+            end
+            audio_end = audio_end + #buffer / 48 -- 48 kHz
+        end
     end
 
     function self:reset()
-        audio_start = nil
+        audio_start, audio_end, audio_clock = nil, nil, nil
+        audio_pending = true
+    end
+
+    function self:finish()
+        audio_pending = false
     end
 
     return self
@@ -597,8 +631,8 @@ local function play_vid(buffer, force_fps, string_unpack)
         fps = force_fps
     end
 
-    -- Adjust buffer size
-    buffer.size = math.ceil(fps) * 2
+    -- Adjust buffer size: 5 seconds of video rides out a slow connection
+    buffer.size = math.ceil(fps) * 5
 
     local first, second = buffer:next(), buffer:next()
 
@@ -628,12 +662,18 @@ local function play_vid(buffer, force_fps, string_unpack)
             break
         end
 
-        local due = (audio_start or start) + frame_count / fps * 1000
+        local offset = frame_count / fps * 1000
         frame_count = frame_count + 1
+        local due = video_start(start) + offset
         local now = os.epoch("utc")
-        if now < due then
-            sleep((due - now) / 1000)
+        while now < due do
+            -- the audio clock can move while we sleep, so look again afterwards
+            sleep(math.min((due - now) / 1000, 0.5))
             now = os.epoch("utc")
+            due = video_start(start) + offset
+            if due - now < 25 then
+                break -- closer than half a tick
+            end
         end
         -- Skip late frames to catch up, but never freeze the picture for long
         if now - due <= 100 or now - last_draw >= 500 then

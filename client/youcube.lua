@@ -1,5 +1,5 @@
 -- Modified copy of CC-YouCube/client (GPL-3.0, see LICENSE.txt):
--- audio and video are downloaded in parallel.
+-- audio and video are downloaded in parallel, audio is buffered and decoded in small steps.
 
 --[[
 _   _ ____ _  _ ____ _  _ ___  ____
@@ -327,7 +327,8 @@ local function play_audio(buffer, title)
 
         -- Adjust buffer size on first chunk
         if buffer.filler.chunkindex == 1 then
-            buffer.size = math.ceil(1024 / (#chunk / 16))
+            -- at least 4 chunks (about 11 s), so a slow request does not cut the sound
+            buffer.size = math.max(4, math.ceil(1024 / (#chunk / 16)))
         end
 
         if chunk == "" then
@@ -340,18 +341,25 @@ local function play_audio(buffer, title)
             end
 
             parallel.waitForAll(table.unpack(play_functions))
+            for i = 1, #audiodevices do
+                audiodevices[i]:finish()
+            end
             return
         end
 
-        local write_functions = {}
-        for i = 1, #audiodevices do
-            local audiodevice = audiodevices[i]
-            table.insert(write_functions, function()
-                audiodevice:write(chunk)
-            end)
-        end
+        -- Decoding a whole chunk at once would freeze the picture, so write it in pieces
+        for start = 1, #chunk, 4096 do
+            local piece = chunk:sub(start, start + 4095)
+            local write_functions = {}
+            for i = 1, #audiodevices do
+                local audiodevice = audiodevices[i]
+                table.insert(write_functions, function()
+                    audiodevice:write(piece)
+                end)
+            end
 
-        parallel.waitForAll(table.unpack(write_functions))
+            parallel.waitForAll(table.unpack(write_functions))
+        end
     end
 end
 
