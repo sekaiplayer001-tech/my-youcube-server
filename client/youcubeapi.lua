@@ -631,8 +631,8 @@ local function play_vid(buffer, force_fps, string_unpack)
         fps = force_fps
     end
 
-    -- Adjust buffer size: 5 seconds of video rides out a slow connection
-    buffer.size = math.ceil(fps) * 5
+    -- Adjust buffer size: 10 seconds of video, about as much as the audio buffer holds
+    buffer.size = math.ceil(fps) * 10
 
     local first, second = buffer:next(), buffer:next()
 
