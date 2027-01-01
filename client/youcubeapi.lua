@@ -251,6 +251,7 @@ function API:request_media(url, width, height)
     if width and height then
         request.width = width * 2
         request.height = height * 3
+        request.hq = self.hq
     end
     self:send(request)
     --return self:receive({ ["media"] = true, ["status"] = true })

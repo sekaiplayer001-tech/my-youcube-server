@@ -10,7 +10,7 @@ Github Repository: https://github.com/Commandcracker/YouCube
 License: GPL-3.0
 ]]
 
-local _VERSION = "0.0.0-poc.1.1.5"
+local _VERSION = "0.0.0-poc.1.1.6"
 
 -- Libraries - OpenLibrarieLoader v1.0.1 --
 
@@ -140,6 +140,11 @@ parser:flag "--nm" "--no-monitor"
 parser:option "--scale"
     :description "Text scale of the monitor (0.5-5): smaller is sharper, but slower"
     :target "scale"
+
+parser:flag "--hq"
+    :description "Better colours, but the server needs about 3x the video length to convert"
+    :target "hq"
+    :action "store_true"
 
 -- stylua: ignore end
 
@@ -287,6 +292,7 @@ end
 -- main --
 
 local youcubeapi = libs.youcubeapi.API.new()
+youcubeapi.hq = args.hq or settings.get("youcube.hq") or nil
 local audiodevices = get_audiodevices()
 
 -- update check --
@@ -727,7 +733,7 @@ local function play(url)
     if has_video then
         -- wait, that the user can see the video info
         sleep(2)
-        local header = youcubeapi:get_vid(0, data.id, width, height).lines
+        local header = youcubeapi:get_vid(0, data.video_id or data.id, width, height).lines
         if header[1] ~= "32Vid 1.1" then
             error("Unsupported file")
         end
@@ -811,7 +817,7 @@ local function play(url)
         if has_video then
             local frame = data.seekable and math.floor(from * fps + 0.5) or nil
             video_buffer = libs.youcubeapi.Buffer.new(
-                libs.youcubeapi.VideoFiller.new(youcubeapi, data.id, width, height, frame),
+                libs.youcubeapi.VideoFiller.new(youcubeapi, data.video_id or data.id, width, height, frame),
                 60
             )
             fillers[#fillers + 1] = fill(video_buffer)
