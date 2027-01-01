@@ -10,7 +10,7 @@ Github Repository: https://github.com/Commandcracker/YouCube
 License: GPL-3.0
 ]]
 
-local _VERSION = "0.0.0-poc.1.1.3"
+local _VERSION = "0.0.0-poc.1.1.4"
 
 -- Libraries - OpenLibrarieLoader v1.0.1 --
 
@@ -130,6 +130,11 @@ parser:option "--fps"
 parser:flag "--setup-speakers"
     :description "Choose which speakers are left and which are right"
     :target "setup_speakers"
+    :action "store_true"
+
+parser:flag "--nm" "--no-monitor"
+    :description "Plays on the computer screen, even if a monitor is attached"
+    :target "no_monitor"
     :action "store_true"
 
 -- stylua: ignore end
@@ -476,34 +481,125 @@ local function bar_colors()
     return dark, light
 end
 
---- The control bar: [pause] time, progress, duration [loop]
-local function draw_bar(state, y)
+local monitor_name -- set while the player is shown on a monitor
+
+--- Screens with enough room get a progress line and a line of buttons
+local function panel_height()
+    local width, height = term.getSize()
+    return (width >= 14 and height >= 9) and 2 or 1
+end
+
+local function paint(x, y, text, fg, bg)
+    term.setCursorPos(x, y)
+    term.setTextColor(fg)
+    term.setBackgroundColor(bg)
+    term.write(text)
+end
+
+--- Draws the controls and remembers where they are, for clicks and touches
+local function draw_panel(state, y)
     local width = term.getSize()
     local dark, light = bar_colors()
     local old_x, old_y = term.getCursorPos()
+    local rows = state.rows
 
-    local left = (state.paused and " > " or " || ") .. format_time(state.position) .. " "
-    local right = (state.duration and " " .. format_time(state.duration) or "") .. (loop and " [LOOP]" or " [loop]")
-    local size = math.max(0, width - #left - #right)
+    local time = format_time(state.position)
+    local total = state.duration and format_time(state.duration) or ""
+    local from = #time + 3
+    local size = math.max(0, width - from - #total - 1)
     local done = 0
     if state.duration and state.duration > 0 then
         done = math.floor(size * math.min(state.position / state.duration, 1))
     end
 
-    term.setCursorPos(1, y)
-    term.setBackgroundColor(dark)
-    term.setTextColor(light)
-    term.clearLine()
-    term.write(left .. ("="):rep(done) .. ("-"):rep(size - done) .. right)
+    paint(1, y, (" "):rep(width), light, dark)
+    paint(2, y, time, light, dark)
+    paint(from, y, (" "):rep(done), dark, light)
+    paint(from + done, y, ("-"):rep(size - done), light, dark)
+    paint(width - #total, y, total, light, dark)
+    state.progress = { y = y, from = from, size = size }
+
+    -- { long label, short label, action, seek offset }
+    local buttons = {
+        { "-" .. seek_step .. "s", "<<", "seek", -seek_step },
+        { state.paused and "PLAY " or "PAUSE", state.paused and ">" or "||", "pause" },
+        { "+" .. seek_step .. "s", ">>", "seek", seek_step },
+        { loop and "LOOP ON" or "LOOP OFF", loop and "L+" or "L-", "loop" },
+    }
+    if state.has_next then
+        buttons[#buttons + 1] = { "NEXT", "N", "skip" }
+    end
+    if rows == 1 then
+        -- only one line: pause and loop sit at the ends of the progress line
+        buttons = { buttons[2], buttons[4] }
+    end
+
+    local label, padding, length = 1, 1, -1
+    for i = 1, #buttons do
+        length = length + #buttons[i][1] + 3
+    end
+    if length > width or rows == 1 then
+        label, padding, length = 2, 0, -1
+        for i = 1, #buttons do
+            length = length + #buttons[i][2] + 1
+        end
+    end
+
+    local button_y = y + rows - 1
+    if rows == 2 then
+        paint(1, button_y, (" "):rep(width), light, dark)
+    end
+    local x = math.max(1, math.floor((width - length) / 2) + 1)
+    state.buttons = {}
+    for i = 1, #buttons do
+        local text = (" "):rep(padding) .. buttons[i][label] .. (" "):rep(padding)
+        local at = x
+        if rows == 1 then
+            at = i == 1 and 1 or width - #text + 1
+        end
+        paint(at, button_y, text, dark, light)
+        state.buttons[i] = { from = at, to = at + #text - 1, y = button_y, action = buttons[i][3], offset = buttons[i][4] }
+        x = x + #text + 1
+    end
+    if rows == 1 then
+        -- the progress line has to fit between the two buttons
+        local left, right = state.buttons[1], state.buttons[2]
+        local text = " " .. time .. (total ~= "" and "/" .. total or "") .. " "
+        local bar_from = left.to + #text + 1
+        local bar_size = math.max(0, right.from - bar_from - 1)
+        local filled = 0
+        if state.duration and state.duration > 0 then
+            filled = math.floor(bar_size * math.min(state.position / state.duration, 1))
+        end
+        paint(left.to + 1, y, (" "):rep(right.from - left.to - 1), light, dark)
+        paint(left.to + 1, y, text:sub(1, right.from - left.to - 1), light, dark)
+        paint(bar_from, y, (" "):rep(filled), dark, light)
+        paint(bar_from + filled, y, ("-"):rep(bar_size - filled), light, dark)
+        state.progress = { y = y, from = bar_from, size = bar_size }
+    end
+
     term.setBackgroundColor(colors.black)
     term.setTextColor(colors.white)
     term.setCursorPos(old_x, old_y)
-
-    -- remember where things are, for mouse clicks
-    state.bar = { y = y, from = #left + 1, size = size, loop_from = width - 5 }
 end
 
---- Waits for a key or a click that changes the playback
+--- What a click or a touch at x, y means
+local function press(state, x, y)
+    for _, button in ipairs(state.buttons or {}) do
+        if y == button.y and x >= button.from and x <= button.to then
+            if button.action == "seek" then
+                return "seek", state.position + button.offset
+            end
+            return button.action
+        end
+    end
+    local bar = state.progress
+    if bar and state.duration and y == bar.y and x >= bar.from and x < bar.from + bar.size then
+        return "seek", (x - bar.from) / bar.size * state.duration
+    end
+end
+
+--- Waits for a key, a click or a touch that changes the playback
 -- @treturn string action
 -- @treturn number|nil new position for "seek"
 local function read_control(state)
@@ -523,16 +619,12 @@ local function read_control(state)
             elseif a == forward_key then
                 return "seek", state.position + seek_step
             end
-        elseif event == "mouse_click" and state.bar and c == state.bar.y then
-            local bar = state.bar
-            if b <= 3 then
-                return "pause"
-            elseif b >= bar.loop_from then
-                return "loop"
-            elseif state.duration and b >= bar.from and b < bar.from + bar.size then
-                return "seek", (b - bar.from) / bar.size * state.duration
+        elseif (event == "monitor_touch" and a == monitor_name) or (event == "mouse_click" and not monitor_name) then
+            local action, target = press(state, b, c)
+            if action then
+                return action, target
             end
-        elseif event == "term_resize" then
+        elseif event == "term_resize" or event == "monitor_resize" then
             return "resize"
         end
     end
@@ -544,8 +636,9 @@ local function play(url)
     print("Requesting media ...")
 
     local width, height = term.getSize()
+    local rows = panel_height()
     if not args.no_video then
-        height = height - 1 -- the last line is for the control bar
+        height = height - rows -- the last lines are for the controls
         youcubeapi:request_media(url, width, height)
     else
         youcubeapi:request_media(url)
@@ -621,13 +714,17 @@ local function play(url)
 
     local bar_y = not args.no_video and height + 1 or nil
     if not bar_y then
-        new_line()
-        bar_y = select(2, term.getCursorPos())
+        for _ = 1, rows do
+            new_line()
+        end
+        bar_y = select(2, term.getCursorPos()) - rows + 1
     end
 
     local state = {
         position = 0,
         paused = false,
+        rows = rows,
+        has_next = data.playlist_videos ~= nil or #queue > 0,
         duration = tonumber(data.duration),
     }
 
@@ -700,7 +797,7 @@ local function play(url)
                 end
                 libs.youcubeapi.play_vid(video_buffer, fps, string_unpack, function()
                     update_position()
-                    draw_bar(state, bar_y)
+                    draw_panel(state, bar_y)
                 end)
                 os.queueEvent("youcube:vid_eof", data)
             end
@@ -723,7 +820,7 @@ local function play(url)
                 while true do
                     sleep(0.5)
                     update_position()
-                    draw_bar(state, bar_y)
+                    draw_panel(state, bar_y)
                 end
             end
         )
@@ -731,7 +828,7 @@ local function play(url)
 
     while true do
         local action, target
-        draw_bar(state, bar_y)
+        draw_panel(state, bar_y)
         parallel.waitForAny(function()
             if state.paused then
                 while true do
@@ -746,7 +843,7 @@ local function play(url)
                 -- these do not interrupt the playback
                 if action == "loop" then
                     loop = not loop
-                    draw_bar(state, bar_y)
+                    draw_panel(state, bar_y)
                 end
             until action ~= "loop" and action ~= "resize" and (data.seekable or action == "skip")
         end)
@@ -839,21 +936,46 @@ local function main()
         term.setTextColor(colors.white)
     end
 
-    local playlist_videos = play(args.URL)
+    local function run()
+        local playlist_videos = play(args.URL)
 
-    if playlist_videos then
-        if args.loop_playlist == true then
-            while true do
-                if playlist_videos then
-                    play_playlist(playlist_videos)
+        if playlist_videos then
+            if args.loop_playlist == true then
+                while true do
+                    if playlist_videos then
+                        play_playlist(playlist_videos)
+                    end
                 end
             end
+            play_playlist(playlist_videos)
         end
-        play_playlist(playlist_videos)
+
+        while restart do
+            play(args.URL)
+        end
     end
 
-    while restart do
-        play(args.URL)
+    local monitor = not args.no_monitor and peripheral.find("monitor")
+    if not monitor then
+        run()
+    else
+        monitor.setTextScale(settings.get("youcube.monitor_scale") or 0.5)
+        monitor.setBackgroundColor(colors.black)
+        monitor.clear()
+        monitor.setCursorPos(1, 1)
+        monitor_name = peripheral.getName(monitor)
+        print("Playing on the monitor, touch its buttons.")
+        print("Keys here: space, arrows, L, R")
+
+        local computer = term.redirect(monitor)
+        local ok, err = pcall(run)
+        if not ok then
+            libs.youcubeapi.reset_term()
+        end
+        term.redirect(computer)
+        if not ok then
+            error(err, 0)
+        end
     end
 
     youcubeapi.websocket.close()
