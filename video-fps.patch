@@ -1,8 +1,8 @@
 diff --git a/src/youcube/yc_download.py b/src/youcube/yc_download.py
-index a2e0206..9faec9a 100644
+index a2e0206..45bd8c4 100644
 --- a/src/youcube/yc_download.py
 +++ b/src/youcube/yc_download.py
-@@ -1,295 +1,386 @@
+@@ -1,295 +1,403 @@
 -#!/usr/bin/env python3
 -# -*- coding: utf-8 -*-
 -
@@ -380,8 +380,19 @@ index a2e0206..9faec9a 100644
 +COOKIE_FILE = create_cookie_file()
 +
 +
++def video_id(media_id: str, hq: bool) -> str:
++    """High quality videos are cached separately"""
++    return media_id + ".hq" if hq else media_id
++
++
 +def download_video(
-+    temp_dir: str, media_id: str, resp: Websocket, loop, width: int, height: int
++    temp_dir: str,
++    media_id: str,
++    resp: Websocket,
++    loop,
++    width: int,
++    height: int,
++    hq: bool = False,
 +):
 +    """
 +    Converts the downloaded video to 32vid
@@ -441,8 +452,10 @@ index a2e0206..9faec9a 100644
 +            resampled,
 +            "--raw",
 +            "-o",
-+            join(DATA_FOLDER, get_video_name(media_id, width, height)),
-+            "--disable-opencl" if DISABLE_OPENCL else "",
++            join(DATA_FOLDER, get_video_name(video_id(media_id, hq), width, height)),
++            *(["--disable-opencl"] if DISABLE_OPENCL else []),
++            # k-means finds better colours for each frame, but is about 10x slower
++            *(["--kmeans"] if hq else []),
 +        ],
 +        handler,
 +    )
@@ -526,6 +539,7 @@ index a2e0206..9faec9a 100644
 +    width: int,
 +    height: int,
 +    spotify_url_processor: SpotifyURLProcessor,
++    hq: bool = False,
 +) -> (dict[str, any], list):
 +    """
 +    Downloads and converts the media from the give URL
@@ -631,7 +645,9 @@ index a2e0206..9faec9a 100644
 +            is_audio_already_downloaded(media_id + suffix)
 +            for suffix in ("", ".l", ".r")
 +        )
-+        video_downloaded = is_video_already_downloaded(media_id, width, height)
++        video_downloaded = is_video_already_downloaded(
++            video_id(media_id, hq), width, height
++        )
 +
 +        if not audio_downloaded or (not video_downloaded and is_video):
 +            run_coroutine_threadsafe(
@@ -649,7 +665,7 @@ index a2e0206..9faec9a 100644
 +            download_audio(temp_dir, media_id, resp, loop)
 +
 +        if not video_downloaded and is_video:
-+            download_video(temp_dir, media_id, resp, loop, width, height)
++            download_video(temp_dir, media_id, resp, loop, width, height, hq)
 +
 +    duration = data.get("duration")
 +    if not duration:  # 6000 bytes of dfpwm are one second
@@ -681,11 +697,12 @@ index a2e0206..9faec9a 100644
 +    for suffix in ("", ".l", ".r"):
 +        files.append(get_audio_name(media_id + suffix))
 +    if is_video:
-+        files.append(get_video_name(media_id, width, height))
++        out["video_id"] = video_id(media_id, hq)
++        files.append(get_video_name(out["video_id"], width, height))
 +
 +    return out, files
 diff --git a/src/youcube/youcube.py b/src/youcube/youcube.py
-index 047d430..f3ff961 100644
+index 047d430..f1c80c3 100644
 --- a/src/youcube/youcube.py
 +++ b/src/youcube/youcube.py
 @@ -6,7 +6,8 @@ YouCube Server
@@ -750,7 +767,15 @@ index 047d430..f3ff961 100644
  async def getchunk(media_file: str, chunkindex: int) -> bytes:
      """Returns a chunk of the given media file"""
      async with await open_async(file=media_file, mode="rb") as file:
-@@ -277,7 +300,16 @@ class Actions:
+@@ -218,6 +241,7 @@ class Actions:
+             message.get("width"),
+             message.get("height"),
+             spotify_url_processor,
++            message.get("hq") is True,
+         )
+         for file in files:
+             request.app.shared_ctx.data[file] = datetime.now()
+@@ -277,7 +301,16 @@ class Actions:
  
              request.app.shared_ctx.data[file_name] = datetime.now()
  
@@ -768,7 +793,7 @@ index 047d430..f3ff961 100644
  
          return {"action": "error", "message": "You dare not use special Characters"}
  
-@@ -310,6 +342,13 @@ class CustomErrorHandler(ErrorHandler):
+@@ -310,6 +343,13 @@ class CustomErrorHandler(ErrorHandler):
          return super().default(request, exception)
  
  
@@ -782,7 +807,7 @@ index 047d430..f3ff961 100644
  app = Sanic("youcube")
  app.error_handler = CustomErrorHandler()
  # FIXME: The Client is not Responsing to Websocket pings
-@@ -433,6 +472,18 @@ async def stream_32vid(request: Request, id: str, width: int, height: int):
+@@ -433,6 +473,18 @@ async def stream_32vid(request: Request, id: str, width: int, height: int):
  # pylint: enable=redefined-outer-name
  
  
@@ -801,7 +826,7 @@ index 047d430..f3ff961 100644
  @app.websocket("/")
  # pylint: disable-next=invalid-name
  async def wshandler(request: Request, ws: Websocket):
-@@ -458,6 +509,9 @@ async def wshandler(request: Request, ws: Websocket):
+@@ -458,6 +510,9 @@ async def wshandler(request: Request, ws: Websocket):
  
          if message.get("action") in actions:
              response = await actions[message.get("action")](message, ws, request)
