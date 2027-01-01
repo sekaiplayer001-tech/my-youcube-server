@@ -98,6 +98,7 @@ function API:detect_bestest_server(_server, _verbose)
                 print(server)
                 term.setTextColor(colors.white)
                 self.websocket = websocket
+                self.url = server
                 break
             elseif i == #servers then
                 error(websocket_error)
@@ -148,6 +149,18 @@ function API:receive(filter)
     end
 
     return data
+end
+
+--- Open a fresh connection, so answers to interrupted requests (seek, pause, skip) never arrive
+function API:reconnect()
+    pcall(self.websocket.close)
+    -- answers are told apart by their URL only, so every connection needs its own
+    self.connections = (self.connections or 0) + 1
+    local websocket, websocket_error = http.websocket(self.url:gsub("/?$", "/", 1) .. "?connection=" .. self.connections)
+    if not websocket then
+        error("Lost connection to server\n" .. tostring(websocket_error))
+    end
+    self.websocket = websocket
 end
 
 --- Send data to The YouCub Server
@@ -213,10 +226,11 @@ end
 -- @tparam number width Video width
 -- @tparam number height Video height
 -- @treturn string line one line of the given 32vid
-function API:get_vid(tracker, id, width, height)
+function API:get_vid(tracker, id, width, height, frame)
     self:send({
         ["action"] = "get_vid",
         ["tracker"] = tracker,
+        ["frame"] = frame,
         ["id"] = id,
         ["width"] = width * 2,
         ["height"] = height * 3,
@@ -273,6 +287,8 @@ function AudioDevice.new(object)
 
     function self:finish() end
 
+    function self:stop() end
+
     function self:setVolume(volume) end
 
     return self
@@ -307,12 +323,7 @@ local function video_start(fallback)
     return audio_start + math.max(0, now - audio_end)
 end
 
-local decoder
-local status, dfpwm = pcall(require, "cc.audio.dfpwm")
-
-if status then
-    decoder = dfpwm.make_decoder()
-end
+local has_dfpwm, dfpwm = pcall(require, "cc.audio.dfpwm")
 
 --- Create's a new Tape instance.
 -- @tparam speaker speaker The speaker
@@ -321,7 +332,7 @@ function Speaker.new(speaker)
     local self = AudioDevice.new({ speaker = speaker })
 
     function self:validate()
-        if not decoder then
+        if not has_dfpwm then
             return "This ComputerCraft version dos not support DFPWM"
         end
     end
@@ -330,8 +341,12 @@ function Speaker.new(speaker)
         self.volume = volume
     end
 
-    function self:write(chunk)
-        local buffer = decoder(chunk)
+    function self:stop()
+        self.speaker.stop()
+    end
+
+    --- @tparam table buffer decoded samples
+    function self:write(buffer)
         while not self.speaker.playAudio(buffer, self.volume) do
             os.pullEvent("speaker_audio_empty")
         end
@@ -389,6 +404,10 @@ function Tape.new(tape)
         end
     end
 
+    function self:stop()
+        self.tape.stop()
+    end
+
     function self:play(chunk)
         self.tape.seek(-self.tape.getSize())
         self.tape.play()
@@ -442,18 +461,28 @@ local AudioFiller = {}
 --- Create's a new AudioFiller instance.
 -- @tparam API youcubeapi API object
 -- @tparam string id Media id
+-- @tparam number chunkindex first chunk
+-- @tparam boolean stereo also fetch the two channels separately
 -- @treturn AudioFiller|Filler instance
-function AudioFiller.new(youcubeapi, id)
+function AudioFiller.new(youcubeapi, id, chunkindex, stereo)
     local self = {
         id = id,
-        chunkindex = 0,
+        chunkindex = chunkindex or 0,
         youcubeapi = youcubeapi,
     }
 
     function self:next()
-        local response = self.youcubeapi:get_chunk(self.chunkindex, self.id)
+        local chunk
+        if stereo then
+            chunk = {
+                self.youcubeapi:get_chunk(self.chunkindex, self.id .. ".l"),
+                self.youcubeapi:get_chunk(self.chunkindex, self.id .. ".r"),
+            }
+        else
+            chunk = { self.youcubeapi:get_chunk(self.chunkindex, self.id) }
+        end
         self.chunkindex = self.chunkindex + 1
-        return response
+        return { chunk } -- Buffer:fill adds every entry of a table
     end
 
     return self
@@ -470,7 +499,7 @@ local VideoFiller = {}
 -- @tparam number width Video width
 -- @tparam number height Video height
 -- @treturn VideoFiller|Filler instance
-function VideoFiller.new(youcubeapi, id, width, height)
+function VideoFiller.new(youcubeapi, id, width, height, frame)
     local self = {
         id = id,
         width = width,
@@ -480,7 +509,11 @@ function VideoFiller.new(youcubeapi, id, width, height)
     }
 
     function self:next()
-        local response = self.youcubeapi:get_vid(self.tracker, self.id, self.width, self.height)
+        local response = self.youcubeapi:get_vid(self.tracker, self.id, self.width, self.height, frame)
+        if frame then
+            -- the server tells where this frame is in the file
+            self.tracker, frame = response.tracker, nil
+        end
         for i = 1, #response.lines do
             self.tracker = self.tracker + #response.lines[i] + 1
         end
@@ -611,54 +644,26 @@ local function draw_frame(frame, string_unpack)
     end
 end
 
---[[- Create's a new Buffer instance.
+--[[- Plays frames until the video ends.
 
     Based on [sanjuuni/raw-player.lua](https://github.com/MCJack123/sanjuuni/blob/c64f8725a9f24dec656819923457717dfb964515/raw-player.lua)
     and [sanjuuni/websocket-player.lua](https://github.com/MCJack123/sanjuuni/blob/30dcabb4b56f1eb32c88e1bce384b0898367ebda/websocket-player.lua)
     @tparam Buffer buffer filled with frames
+    @tparam number fps
+    @tparam function after_frame called after every drawn frame
 ]]
-local function play_vid(buffer, force_fps, string_unpack)
-    if not string_unpack then
-        string_unpack = string.unpack
-    end
-
-    if buffer:next() ~= "32Vid 1.1" then
-        error("Unsupported file")
-    end
-
-    local fps = tonumber(buffer:next())
-    if force_fps then
-        fps = force_fps
-    end
+local function play_vid(buffer, fps, string_unpack, after_frame)
+    string_unpack = string_unpack or string.unpack
 
     -- Adjust buffer size: 10 seconds of video, about as much as the audio buffer holds
     buffer.size = math.ceil(fps) * 10
-
-    local first, second = buffer:next(), buffer:next()
-
-    if second == "" or second == nil then
-        fps = 0
-    end
-    term.clear()
 
     local start = os.epoch("utc")
     local frame_count = 0
     local last_draw = 0
     while true do
-        local frame
-        if first then
-            frame, first = first, nil
-        elseif second then
-            frame, second = second, nil
-        else
-            frame = buffer:next()
-        end
+        local frame = buffer:next()
         if frame == "" or frame == nil then
-            break
-        end
-        if fps == 0 then
-            draw_frame(frame, string_unpack)
-            read()
             break
         end
 
@@ -678,18 +683,35 @@ local function play_vid(buffer, force_fps, string_unpack)
         -- Skip late frames to catch up, but never freeze the picture for long
         if now - due <= 100 or now - last_draw >= 500 then
             draw_frame(frame, string_unpack)
+            if after_frame then
+                after_frame()
+            end
             last_draw = now
             sleep(0) -- let audio and buffering run
         end
     end
-    reset_term()
+end
+
+--- Seconds of sound heard since the audio devices were reset, nil before the first sound
+local function audio_position()
+    if audio_start then
+        return (math.min(os.epoch("utc"), audio_end) - audio_start) / 1000
+    end
+end
+
+--- Seconds of sound that are written but not heard yet
+local function audio_remaining()
+    if audio_end then
+        return math.max(0, audio_end - os.epoch("utc")) / 1000
+    end
+    return 0
 end
 
 return {
     --- "Metadata" - [YouCube API](https://commandcracker.github.io/YouCube/) Version
     _API_VERSION = "0.0.0-poc.1.0.0",
     --- "Metadata" - Library Version
-    _VERSION = "0.0.0-poc.1.4.2",
+    _VERSION = "0.0.0-poc.1.4.3",
     --- "Metadata" - Description
     _DESCRIPTION = "Library for accessing YouCub's API",
     --- "Metadata" - Homepage / Url
@@ -706,5 +728,8 @@ return {
     VideoFiller = VideoFiller,
     Buffer = Buffer,
     play_vid = play_vid,
+    draw_frame = draw_frame,
+    audio_position = audio_position,
+    audio_remaining = audio_remaining,
     reset_term = reset_term,
 }
