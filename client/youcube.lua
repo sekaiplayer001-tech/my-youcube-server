@@ -10,7 +10,7 @@ Github Repository: https://github.com/Commandcracker/YouCube
 License: GPL-3.0
 ]]
 
-local _VERSION = "0.0.0-poc.1.1.2"
+local _VERSION = "0.0.0-poc.1.1.3"
 
 -- Libraries - OpenLibrarieLoader v1.0.1 --
 
@@ -127,6 +127,11 @@ parser:option "--fps"
     :description "Force sanjuuni to use a specified frame rate"
     :target "force_fps"
 
+parser:flag "--setup-speakers"
+    :description "Choose which speakers are left and which are right"
+    :target "setup_speakers"
+    :action "store_true"
+
 -- stylua: ignore end
 
 local args = parser:parse({ ... })
@@ -207,6 +212,50 @@ local function get_audiodevices()
     end
 
     return valid_audiodevices
+end
+
+-- stereo --
+
+-- Every speaker gets a side: saved by --setup-speakers, else by its name, else they alternate
+local function speaker_side(name, index)
+    local saved = settings.get("youcube.speakers") or {}
+    if saved[name] then
+        return saved[name]
+    end
+    if name == "left" or name == "right" then
+        return name
+    end
+    return index % 2 == 1 and "left" or "right"
+end
+
+local function setup_speakers()
+    local speakers = { peripheral.find("speaker") }
+    if #speakers == 0 then
+        error("No speakers found", 0)
+    end
+    local sides = {}
+    for i = 1, #speakers do
+        local name = peripheral.getName(speakers[i])
+        print(("Speaker %d/%d (%s) is beeping."):format(i, #speakers, name))
+        print("L = left, R = right, Space = again")
+        while true do
+            speakers[i].playNote("pling", 3, 12)
+            local _, key = os.pullEvent("key")
+            if key == keys.l or key == keys.r then
+                sides[name] = key == keys.l and "left" or "right"
+                print("-> " .. sides[name])
+                break
+            end
+        end
+    end
+    settings.set("youcube.speakers", sides)
+    settings.save()
+    print("Saved.")
+end
+
+if args.setup_speakers then
+    setup_speakers()
+    return
 end
 
 -- main --
@@ -314,7 +363,25 @@ local function update_checker()
     end
 end
 
-local function play_audio(buffer, title)
+local function stop_audio()
+    for i = 1, #audiodevices do
+        audiodevices[i]:stop()
+    end
+end
+
+local function play_audio(buffer, title, stereo)
+    local make_decoder = require and require("cc.audio.dfpwm").make_decoder
+    -- the decoder has a memory, so every channel needs its own
+    local decoders = { make_decoder(), make_decoder() }
+    local sides, speaker_count = {}, 0
+    for i = 1, #audiodevices do
+        local speaker = audiodevices[i].speaker
+        if speaker then
+            speaker_count = speaker_count + 1
+            local side = speaker_side(peripheral.getName(speaker), speaker_count)
+            sides[i] = side == "right" and 2 or 1
+        end
+    end
     for i = 1, #audiodevices do
         local audiodevice = audiodevices[i]
         audiodevice:reset()
@@ -325,13 +392,7 @@ local function play_audio(buffer, title)
     while true do
         local chunk = buffer:next()
 
-        -- Adjust buffer size on first chunk
-        if buffer.filler.chunkindex == 1 then
-            -- at least 4 chunks (about 11 s), so a slow request does not cut the sound
-            buffer.size = math.max(4, math.ceil(1024 / (#chunk / 16)))
-        end
-
-        if chunk == "" then
+        if chunk[1] == "" then
             local play_functions = {}
             for i = 1, #audiodevices do
                 local audiodevice = audiodevices[i]
@@ -344,22 +405,28 @@ local function play_audio(buffer, title)
             for i = 1, #audiodevices do
                 audiodevices[i]:finish()
             end
+            -- let the speakers play out what they still hold
+            sleep(libs.youcubeapi.audio_remaining())
             return
         end
 
-        -- Decoding a whole chunk at once would freeze the picture, so write it in pieces
-        for start = 1, #chunk, 4096 do
-            local piece = chunk:sub(start, start + 4095)
-            local write_functions = {}
-            for i = 1, #audiodevices do
-                local audiodevice = audiodevices[i]
-                table.insert(write_functions, function()
-                    audiodevice:write(piece)
-                end)
+        local pcm = {}
+        local write_functions = {}
+        for i = 1, #audiodevices do
+            local audiodevice = audiodevices[i]
+            local channel = stereo and sides[i] or 1
+            local data = chunk[channel]
+            if sides[i] then
+                pcm[channel] = pcm[channel] or decoders[channel](data)
+                data = pcm[channel]
+            elseif stereo then
+                data = chunk[1]
             end
-
-            parallel.waitForAll(table.unpack(write_functions))
+            write_functions[#write_functions + 1] = function()
+                audiodevice:write(data)
+            end
         end
+        parallel.waitForAll(table.unpack(write_functions))
     end
 end
 
@@ -370,17 +437,116 @@ local queue = {}
 local restart = false
 -- #endregion
 
+local loop = args.loop == true
+
 -- keys
 local skip_key = settings.get("youcube.keys.skip") or keys.d
 local restart_key = settings.get("youcube.keys.restart") or keys.r
 local back_key = settings.get("youcube.keys.back") or keys.a
+local pause_key = settings.get("youcube.keys.pause") or keys.space
+local loop_key = settings.get("youcube.keys.loop") or keys.l
+local rewind_key = settings.get("youcube.keys.rewind") or keys.left
+local forward_key = settings.get("youcube.keys.forward") or keys.right
+local seek_step = settings.get("youcube.seek_step") or 10
+
+-- 6000 bytes of DFPWM are one second, the server sends 4096 at once
+local CHUNK_SECONDS = 4096 / 6000
+
+local function format_time(seconds)
+    seconds = math.floor(seconds)
+    if seconds >= 3600 then
+        return ("%d:%02d:%02d"):format(math.floor(seconds / 3600), math.floor(seconds / 60) % 60, seconds % 60)
+    end
+    return ("%d:%02d"):format(math.floor(seconds / 60), seconds % 60)
+end
+
+-- Every video frame brings its own palette: take its darkest and brightest colour
+local function bar_colors()
+    local dark, light, min, max = colors.black, colors.white, math.huge, -1
+    for i = 0, 15 do
+        local r, g, b = term.getPaletteColour(2 ^ i)
+        local brightness = r * 3 + g * 6 + b
+        if brightness < min then
+            dark, min = 2 ^ i, brightness
+        end
+        if brightness > max then
+            light, max = 2 ^ i, brightness
+        end
+    end
+    return dark, light
+end
+
+--- The control bar: [pause] time, progress, duration [loop]
+local function draw_bar(state, y)
+    local width = term.getSize()
+    local dark, light = bar_colors()
+    local old_x, old_y = term.getCursorPos()
+
+    local left = (state.paused and " > " or " || ") .. format_time(state.position) .. " "
+    local right = (state.duration and " " .. format_time(state.duration) or "") .. (loop and " [LOOP]" or " [loop]")
+    local size = math.max(0, width - #left - #right)
+    local done = 0
+    if state.duration and state.duration > 0 then
+        done = math.floor(size * math.min(state.position / state.duration, 1))
+    end
+
+    term.setCursorPos(1, y)
+    term.setBackgroundColor(dark)
+    term.setTextColor(light)
+    term.clearLine()
+    term.write(left .. ("="):rep(done) .. ("-"):rep(size - done) .. right)
+    term.setBackgroundColor(colors.black)
+    term.setTextColor(colors.white)
+    term.setCursorPos(old_x, old_y)
+
+    -- remember where things are, for mouse clicks
+    state.bar = { y = y, from = #left + 1, size = size, loop_from = width - 5 }
+end
+
+--- Waits for a key or a click that changes the playback
+-- @treturn string action
+-- @treturn number|nil new position for "seek"
+local function read_control(state)
+    while true do
+        local event, a, b, c = os.pullEvent()
+        if event == "key" and not b then
+            if a == skip_key then
+                return "skip"
+            elseif a == restart_key then
+                return "seek", 0
+            elseif a == pause_key then
+                return "pause"
+            elseif a == loop_key then
+                return "loop"
+            elseif a == rewind_key then
+                return "seek", state.position - seek_step
+            elseif a == forward_key then
+                return "seek", state.position + seek_step
+            end
+        elseif event == "mouse_click" and state.bar and c == state.bar.y then
+            local bar = state.bar
+            if b <= 3 then
+                return "pause"
+            elseif b >= bar.loop_from then
+                return "loop"
+            elseif state.duration and b >= bar.from and b < bar.from + bar.size then
+                return "seek", (b - bar.from) / bar.size * state.duration
+            end
+        elseif event == "term_resize" then
+            return "resize"
+        end
+    end
+end
 
 local function play(url)
     restart = false
+    youcubeapi:reconnect()
     print("Requesting media ...")
 
+    local width, height = term.getSize()
     if not args.no_video then
-        youcubeapi:request_media(url, term.getSize())
+        height = height - 1 -- the last line is for the control bar
+        youcubeapi:request_media(url, width, height)
     else
         youcubeapi:request_media(url)
     end
@@ -400,7 +566,7 @@ local function play(url)
         else
             new_line()
         end
-    until data.action == "media"
+    until data.action == "media" or data.action == "error"
 
     if data.action == "error" then
         error(data.message)
@@ -419,124 +585,202 @@ local function play(url)
         print("Views: " .. libs.numberformatter.compact(data.view_count))
     end
 
-    if not args.no_video then
+    print("Space pause, arrows seek, L loop")
+    if not data.seekable then
+        printError("Old server: pause and seek are off")
+    end
+
+    local speaker_count = 0
+    for i = 1, #audiodevices do
+        if audiodevices[i].speaker then
+            speaker_count = speaker_count + 1
+        end
+    end
+    local stereo = data.stereo == true and speaker_count > 1 and not args.no_audio
+
+    local string_unpack
+    if not string.unpack then
+        string_unpack = libs.string_pack.unpack
+    end
+
+    local has_video, fps = not args.no_video, nil
+    if has_video then
         -- wait, that the user can see the video info
         sleep(2)
-    end
-
-    local video_buffer = libs.youcubeapi.Buffer.new(
-        libs.youcubeapi.VideoFiller.new(youcubeapi, data.id, term.getSize()),
-        60 -- Most videos run on 30 fps, so we store 2s of video.
-    )
-
-    local audio_buffer = libs.youcubeapi.Buffer.new(
-        libs.youcubeapi.AudioFiller.new(youcubeapi, data.id),
-        --[[
-            We want to buffer 1024 chunks.
-            One chunks is 16 bits.
-            The server (with default settings) sends 32 chunks at once.
-        ]]
-        32
-    )
-
-    if args.verbose then
+        local header = youcubeapi:get_vid(0, data.id, width, height).lines
+        if header[1] ~= "32Vid 1.1" then
+            error("Unsupported file")
+        end
+        fps = args.force_fps or tonumber(header[2])
         term.clear()
-        term.setCursorPos(1, 1)
-        term.write("[DEBUG MODE]")
-    end
-
-    -- Audio and video are requested side by side, so neither waits for the other's round trip
-    local function fill(buffer)
-        return function()
-            while true do
-                if buffer:fill() then
-                    os.queueEvent("youcube:fill_buffers") -- wake up the player
-                else
-                    sleep(0.05)
-                end
-            end
+        if header[4] == nil or header[4] == "" then -- a still picture
+            libs.youcubeapi.draw_frame(header[3], string_unpack or string.unpack)
+            has_video, fps = false, nil
         end
     end
 
-    local function fill_buffers()
-        local fillers = {}
+    local bar_y = not args.no_video and height + 1 or nil
+    if not bar_y then
+        new_line()
+        bar_y = select(2, term.getCursorPos())
+    end
+
+    local state = {
+        position = 0,
+        paused = false,
+        duration = tonumber(data.duration),
+    }
+
+    -- Plays from state.position until the end, audio and video are requested side by side
+    local function play_segment()
+        youcubeapi:reconnect()
+        local chunkindex = math.floor(state.position / CHUNK_SECONDS)
+        local from = state.position
         if not args.no_audio then
-            fillers[#fillers + 1] = fill(audio_buffer)
+            from = chunkindex * CHUNK_SECONDS -- sound can only start at a chunk
         end
-        if not args.no_video then
-            fillers[#fillers + 1] = fill(video_buffer)
-        end
-        if args.verbose then
-            fillers[#fillers + 1] = function()
+
+        local audio_buffer, video_buffer
+        local fillers, players = {}, {}
+
+        local function fill(buffer)
+            return function()
                 while true do
-                    term.setCursorPos(1, ({ term.getSize() })[2])
-                    term.clearLine()
-                    term.write("Audio_Buffer: " .. #audio_buffer.buffer)
-                    sleep(0.5)
+                    if buffer:fill() then
+                        os.queueEvent("youcube:fill_buffers") -- wake up the player
+                    else
+                        sleep(0.05)
+                    end
                 end
             end
         end
-        if #fillers == 0 then
-            while true do
-                os.pullEvent()
-            end
-        end
-        parallel.waitForAll(table.unpack(fillers))
-    end
 
-    local function _play_video()
-        if not args.no_video then
-            local string_unpack
-            if not string.unpack then
-                string_unpack = libs.string_pack.unpack
-            end
-
-            os.queueEvent("youcube:vid_playing", data)
-            libs.youcubeapi.play_vid(video_buffer, args.force_fps, string_unpack)
-            os.queueEvent("youcube:vid_eof", data)
-        end
-    end
-
-    local function _play_audio()
         if not args.no_audio then
-            os.queueEvent("youcube:audio_playing", data)
-            play_audio(audio_buffer, data.title)
-            os.queueEvent("youcube:audio_eof", data)
+            -- 8 chunks are about 5 s, so a slow request does not cut the sound
+            audio_buffer = libs.youcubeapi.Buffer.new(
+                libs.youcubeapi.AudioFiller.new(youcubeapi, data.id, chunkindex, stereo),
+                8
+            )
+            fillers[#fillers + 1] = fill(audio_buffer)
+            players[#players + 1] = function()
+                os.queueEvent("youcube:audio_playing", data)
+                play_audio(audio_buffer, data.title, stereo)
+                os.queueEvent("youcube:audio_eof", data)
+            end
         end
+
+        local started = os.epoch("utc")
+        local function update_position()
+            local elapsed
+            if args.no_audio then
+                elapsed = (os.epoch("utc") - started) / 1000
+            else
+                elapsed = libs.youcubeapi.audio_position() or 0
+            end
+            state.position = from + elapsed
+            if state.duration then
+                state.position = math.min(state.position, state.duration)
+            end
+        end
+
+        state.update_position = update_position
+
+        if has_video then
+            local frame = data.seekable and math.floor(from * fps + 0.5) or nil
+            video_buffer = libs.youcubeapi.Buffer.new(
+                libs.youcubeapi.VideoFiller.new(youcubeapi, data.id, width, height, frame),
+                60
+            )
+            fillers[#fillers + 1] = fill(video_buffer)
+            players[#players + 1] = function()
+                os.queueEvent("youcube:vid_playing", data)
+                if not data.seekable then -- the file starts with two header lines
+                    video_buffer:next()
+                    video_buffer:next()
+                end
+                libs.youcubeapi.play_vid(video_buffer, fps, string_unpack, function()
+                    update_position()
+                    draw_bar(state, bar_y)
+                end)
+                os.queueEvent("youcube:vid_eof", data)
+            end
+        end
+
+        parallel.waitForAny(
+            function()
+                if #fillers == 0 then
+                    while true do
+                        os.pullEvent()
+                    end
+                end
+                parallel.waitForAll(table.unpack(fillers))
+            end,
+            function()
+                os.queueEvent("youcube:playing")
+                parallel.waitForAll(table.unpack(players))
+            end,
+            function()
+                while true do
+                    sleep(0.5)
+                    update_position()
+                    draw_bar(state, bar_y)
+                end
+            end
+        )
     end
 
-    local function _play_media()
-        os.queueEvent("youcube:playing")
-        parallel.waitForAll(_play_video, _play_audio)
-    end
+    while true do
+        local action, target
+        draw_bar(state, bar_y)
+        parallel.waitForAny(function()
+            if state.paused then
+                while true do
+                    os.pullEvent("youcube:never")
+                end
+            end
+            play_segment()
+            action = "end"
+        end, function()
+            repeat
+                action, target = read_control(state)
+                -- these do not interrupt the playback
+                if action == "loop" then
+                    loop = not loop
+                    draw_bar(state, bar_y)
+                end
+            until action ~= "loop" and action ~= "resize" and (data.seekable or action == "skip")
+        end)
 
-    local function _hotkey_handler()
-        while true do
-            local _, key = os.pullEvent("key")
-
-            if key == skip_key then
+        if action == "end" then
+            if not loop then
+                break
+            end
+            state.position = 0
+        else
+            if not state.paused then
+                state.update_position()
+            end
+            stop_audio()
+            if action == "skip" then
                 back_buffer[#back_buffer + 1] = url --finished playing, push the value to the back buffer
                 if #back_buffer > max_back then
-                    back_buffer[1] = nil --remove it from the front of the buffer
-                end
-                if not args.no_video then
-                    libs.youcubeapi.reset_term()
+                    table.remove(back_buffer, 1)
                 end
                 break
-            end
-
-            if key == restart_key then
-                queue[#queue + 1] = url --add the current song to upcoming
-                if not args.no_video then
-                    libs.youcubeapi.reset_term()
+            elseif action == "pause" then
+                state.paused = not state.paused
+            elseif action == "seek" then
+                if state.duration then
+                    target = math.min(target, state.duration - 1)
                 end
-                restart = true
-                break
+                state.position = math.max(0, target)
             end
         end
     end
 
-    parallel.waitForAny(fill_buffers, _play_media, _hotkey_handler)
+    if not args.no_video then
+        libs.youcubeapi.reset_term()
+    end
 
     if data.playlist_videos then
         return data.playlist_videos
@@ -569,6 +813,7 @@ local function play_playlist(playlist)
                     if prev then --nil/false check
                         queue[#queue + 1] = prev --add previous song to upcoming
                     end
+                    stop_audio()
                     if not args.no_video then
                         libs.youcubeapi.reset_term()
                     end
@@ -596,11 +841,6 @@ local function main()
 
     local playlist_videos = play(args.URL)
 
-    if args.loop == true then
-        while true do
-            play(args.URL)
-        end
-    end
     if playlist_videos then
         if args.loop_playlist == true then
             while true do
@@ -617,10 +857,6 @@ local function main()
     end
 
     youcubeapi.websocket.close()
-
-    if not args.no_video then
-        libs.youcubeapi.reset_term()
-    end
 
     os.queueEvent("youcube:playback_ended")
 end
