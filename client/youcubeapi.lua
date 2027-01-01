@@ -29,6 +29,8 @@ local API = {}
 function API.new(websocket)
     return setmetatable({
         websocket = websocket,
+        seq = 0,
+        expect = {}, -- number of the request whose answer is wanted, per action
     }, { __index = API })
 end
 
@@ -98,7 +100,6 @@ function API:detect_bestest_server(_server, _verbose)
                 print(server)
                 term.setTextColor(colors.white)
                 self.websocket = websocket
-                self.url = server
                 break
             elseif i == #servers then
                 error(websocket_error)
@@ -137,6 +138,12 @@ function API:receive(filter)
         error("Failed to parse message\n" .. err)
     end
 
+    -- the answer to a request that was interrupted by a seek or a pause: ignore it
+    local expected = self.expect[data.action]
+    if expected and data.seq and data.seq ~= expected then
+        return self:receive(filter)
+    end
+
     if filter then
         --if type(filter) == "table" then
         --    if not filter[data.action] then
@@ -151,21 +158,16 @@ function API:receive(filter)
     return data
 end
 
---- Open a fresh connection, so answers to interrupted requests (seek, pause, skip) never arrive
-function API:reconnect()
-    pcall(self.websocket.close)
-    -- answers are told apart by their URL only, so every connection needs its own
-    self.connections = (self.connections or 0) + 1
-    local websocket, websocket_error = http.websocket(self.url:gsub("/?$", "/", 1) .. "?connection=" .. self.connections)
-    if not websocket then
-        error("Lost connection to server\n" .. tostring(websocket_error))
-    end
-    self.websocket = websocket
-end
-
 --- Send data to The YouCub Server
 -- @tparam table data data to send
 function API:send(data)
+    local answers = { get_chunk = "chunk", get_vid = "vid", request_media = "media" }
+    local answer = answers[data.action]
+    if answer then
+        self.seq = self.seq + 1
+        self.expect[answer] = self.seq
+        data.seq = self.seq
+    end
     local status, retval = pcall(self.websocket.send, textutils.serialiseJSON(data))
     if not status then
         error("Lost connection to server\n" .. retval)

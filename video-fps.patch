@@ -1,8 +1,8 @@
 diff --git a/src/youcube/yc_download.py b/src/youcube/yc_download.py
-index a2e0206..c39f64e 100644
+index a2e0206..9faec9a 100644
 --- a/src/youcube/yc_download.py
 +++ b/src/youcube/yc_download.py
-@@ -1,295 +1,373 @@
+@@ -1,295 +1,386 @@
 -#!/usr/bin/env python3
 -# -*- coding: utf-8 -*-
 -
@@ -475,8 +475,16 @@ index a2e0206..c39f64e 100644
 +        logger.debug("%s%s", prefix, line)
 +        # TODO: send message to resp
 +
-+    dfpwm = ["-vn", "-f", "dfpwm", "-ar", "48000", "-ac", "1"]
-+    stereo = "aformat=channel_layouts=stereo,pan=mono|c0="
++    dfpwm = ["-f", "dfpwm", "-ar", "48000", "-ac", "1"]
++    # DFPWM is 1 bit per sample and hisses: an even, loud signal stays well above the noise.
++    # The loudness is set before splitting, so the balance between left and right is kept.
++    filters = (
++        "[0:a:0]aformat=channel_layouts=stereo,highpass=f=30,"
++        "loudnorm=I=-14:TP=-2:LRA=11,lowpass=f=16000,aresample=48000,asplit=3[m][a][b];"
++        "[m]pan=mono|c0=0.5*c0+0.5*c1[mono];"
++        "[a]pan=mono|c0=c0[left];"
++        "[b]pan=mono|c0=c1[right]"
++    )
 +
 +    returncode = run_with_live_output(
 +        [
@@ -484,15 +492,19 @@ index a2e0206..c39f64e 100644
 +            "-y",
 +            "-i",
 +            join(temp_dir, listdir(temp_dir)[0]),
++            "-filter_complex",
++            filters,
 +            # mono mix, then the left and the right channel
++            "-map",
++            "[mono]",
 +            *dfpwm,
 +            join(DATA_FOLDER, get_audio_name(media_id)),
-+            "-af",
-+            stereo + "c0",
++            "-map",
++            "[left]",
 +            *dfpwm,
 +            join(DATA_FOLDER, get_audio_name(media_id + ".l")),
-+            "-af",
-+            stereo + "c1",
++            "-map",
++            "[right]",
 +            *dfpwm,
 +            join(DATA_FOLDER, get_audio_name(media_id + ".r")),
 +        ],
@@ -546,7 +558,8 @@ index a2e0206..c39f64e 100644
 +    # FIXME: Cleanup on Exception
 +    with TemporaryDirectory(prefix="youcube-") as temp_dir:
 +        yt_dl_options = {
-+            "format": "worst[ext=mp4]/worst" if is_video else "worstaudio[audio_channels>=2]/worstaudio/worst",
++            # a small picture is enough for ComputerCraft, the sound should be the best there is
++            "format": "bv*[height<=360][vcodec^=avc1]+ba/b[height<=360]/bv*[height<=360]+ba/wv*+ba/w" if is_video else "ba/b",
 +            "outtmpl": join(temp_dir, "%(id)s.%(ext)s"),
 +            "default_search": "auto",
 +            "restrictfilenames": True,
@@ -672,7 +685,7 @@ index a2e0206..c39f64e 100644
 +
 +    return out, files
 diff --git a/src/youcube/youcube.py b/src/youcube/youcube.py
-index 047d430..8b30019 100644
+index 047d430..f3ff961 100644
 --- a/src/youcube/youcube.py
 +++ b/src/youcube/youcube.py
 @@ -6,7 +6,8 @@ YouCube Server
@@ -788,3 +801,13 @@ index 047d430..8b30019 100644
  @app.websocket("/")
  # pylint: disable-next=invalid-name
  async def wshandler(request: Request, ws: Websocket):
+@@ -458,6 +509,9 @@ async def wshandler(request: Request, ws: Websocket):
+ 
+         if message.get("action") in actions:
+             response = await actions[message.get("action")](message, ws, request)
++            # lets the client tell apart answers to requests it gave up on
++            if "seq" in message:
++                response["seq"] = message["seq"]
+             await ws.send(dumps(response))
+ 
+ 
