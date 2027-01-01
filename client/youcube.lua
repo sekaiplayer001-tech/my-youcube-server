@@ -10,7 +10,7 @@ Github Repository: https://github.com/Commandcracker/YouCube
 License: GPL-3.0
 ]]
 
-local _VERSION = "0.0.0-poc.1.1.4"
+local _VERSION = "0.0.0-poc.1.1.5"
 
 -- Libraries - OpenLibrarieLoader v1.0.1 --
 
@@ -137,6 +137,10 @@ parser:flag "--nm" "--no-monitor"
     :target "no_monitor"
     :action "store_true"
 
+parser:option "--scale"
+    :description "Text scale of the monitor (0.5-5): smaller is sharper, but slower"
+    :target "scale"
+
 -- stylua: ignore end
 
 local args = parser:parse({ ... })
@@ -261,6 +265,23 @@ end
 if args.setup_speakers then
     setup_speakers()
     return
+end
+
+-- A big monitor at the smallest text has 13000 characters, far too many to redraw smoothly
+local function set_monitor_scale(monitor)
+    local scale = tonumber(args.scale) or settings.get("youcube.monitor_scale")
+    if scale then
+        monitor.setTextScale(scale)
+        return
+    end
+    local max_cells = settings.get("youcube.max_cells") or 5000
+    for half = 1, 10 do
+        monitor.setTextScale(half / 2)
+        local width, height = monitor.getSize()
+        if width * height <= max_cells then
+            return
+        end
+    end
 end
 
 -- main --
@@ -512,6 +533,13 @@ local function draw_panel(state, y)
         done = math.floor(size * math.min(state.position / state.duration, 1))
     end
 
+    -- every write costs frame time: only draw when something looks different
+    local look = table.concat({ time, done, dark, light, width, y, tostring(state.paused), tostring(loop) }, " ")
+    if look == state.look then
+        return
+    end
+    state.look = look
+
     paint(1, y, (" "):rep(width), light, dark)
     paint(2, y, time, light, dark)
     paint(from, y, (" "):rep(done), dark, light)
@@ -632,7 +660,6 @@ end
 
 local function play(url)
     restart = false
-    youcubeapi:reconnect()
     print("Requesting media ...")
 
     local width, height = term.getSize()
@@ -730,7 +757,6 @@ local function play(url)
 
     -- Plays from state.position until the end, audio and video are requested side by side
     local function play_segment()
-        youcubeapi:reconnect()
         local chunkindex = math.floor(state.position / CHUNK_SECONDS)
         local from = state.position
         if not args.no_audio then
@@ -843,6 +869,10 @@ local function play(url)
                 -- these do not interrupt the playback
                 if action == "loop" then
                     loop = not loop
+                    draw_panel(state, bar_y)
+                end
+                if action == "resize" then
+                    state.look = nil
                     draw_panel(state, bar_y)
                 end
             until action ~= "loop" and action ~= "resize" and (data.seekable or action == "skip")
@@ -959,7 +989,7 @@ local function main()
     if not monitor then
         run()
     else
-        monitor.setTextScale(settings.get("youcube.monitor_scale") or 0.5)
+        set_monitor_scale(monitor)
         monitor.setBackgroundColor(colors.black)
         monitor.clear()
         monitor.setCursorPos(1, 1)
